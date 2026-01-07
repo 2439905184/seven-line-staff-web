@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>七线谱编辑器</title>
+<style>
+body{margin:0;font:12px sans-serif;background:#fff}
+svg{background:#fff;border:1px solid #ccc}
+.line{cursor:crosshair}
+.key{fill:#f60;stroke:#d40;cursor:move}
+.note{fill:#08c;stroke:#06a;cursor:pointer}
+.playing{fill:#0c0}
+.bar{stroke:#888;stroke-width:1}
+button{margin:5px}
+</style>
+</head>
+<body>
+
+<div id="app"></div>
+
+<script>
+const NS="http://www.w3.org/2000/svg";
+const W=800,H=120,H2=120,H3=200,STEP=12,LINE=7;
+let data={
+  vol:[{t:0,v:80},{t:480,v:80}],
+  speed:[{t:0,v:120},{t:480,v:120}],
+  notes:[]
+};
+let playing=false,playTimer=null,playStart=0;
+
+function $(s){return document.querySelector(s)}
+function el(tag,attr,parent){
+  const e=document.createElementNS(NS,tag);
+  for(let k in attr)e.setAttribute(k,attr[k]);
+  if(parent)parent.appendChild(e);
+  return e;
+}
+function snap(x){return Math.round(x/STEP)*STEP;}
+function t2x(t){return 40+t*1.5;}
+function y2p(y){return Math.round((y-20)/10);}
+function p2y(p){return 20+p*10;}
+
+function buildLine(name,h,arr,color){
+  const svg=el("svg",{width:W,height:h},$("#app"));
+  const g=el("g",{class:"line"},svg);
+  el("rect",{width:W,height:h,fill:"#fff",stroke:"none"},g);
+  for(let i=0;i<=W;i+=STEP)el("line",{x1:i,y1:0,x2:i,y2:h,stroke:"#eee"},g);
+  for(let i=0;i<=100;i+=20)el("line",{x1:0,y1:i,x2:W,y2:i,stroke:"#eee"},g);
+  el("line",{x1:40,y1:0,x2:40,y2:h,stroke:"#000"},g);
+  const poly=el("polyline",{fill:"none",stroke:color,"stroke-width":2},g);
+  function draw(){
+    let pts="";
+    for(let i=0;i<arr.length;i++){
+      let x=t2x(arr[i].t),y=h-arr[i].v*(h-20)/100-10;
+      pts+=x+","+y+" ";
+    }
+    poly.setAttribute("points",pts);
+    svg.querySelectorAll(".key").forEach(e=>e.remove());
+    for(let i=0;i<arr.length;i++){
+      let x=t2x(arr[i].t),y=h-arr[i].v*(h-20)/100-10;
+      const c=el("circle",{cx:x,cy:y,r:4,class:"key",fill:color},g);
+      c.onmousedown=ev=>{
+        ev.preventDefault();
+        const move=e=>{
+          let nx=e.clientX-svg.getBoundingClientRect().left;
+          let nv=Math.max(0,Math.min(100,Math.round((h-e.clientY+svg.getBoundingClientRect().top-10)*100/(h-20))));
+          arr[i].v=nv;
+          draw();
+        };
+        const up=e=>{
+          document.removeEventListener("mousemove",move);
+          document.removeEventListener("mouseup",up);
+        };
+        document.addEventListener("mousemove",move);
+        document.addEventListener("mouseup",up);
+      };
+    }
+  }
+  draw();
+  svg.onclick=ev=>{
+    if(ev.target.classList.contains("key"))return;
+    let rect=svg.getBoundingClientRect();
+    let x=ev.clientX-rect.left,y=ev.clientY-rect.top;
+    if(x<40)return;
+    let t=Math.round((x-40)/1.5),v=Math.max(0,Math.min(100,Math.round((h-y-10)*100/(h-20))));
+    arr.push({t:t,v:v});
+    arr.sort((a,b)=>a.t-b.t);
+    draw();
+    updateJSON();
+  };
+}
+
+function buildStaff(){
+  const svg=el("svg",{width:W,height:H3},$("#app"));
+  const g=el("g",{class:"staff"},svg);
+  el("rect",{width:W,height:H3,fill:"#fff"},g);
+  for(let i=0;i<LINE;i++){
+    el("line",{x1:40,y1:20+i*10,x2:W,y2:20+i*10,stroke:"#000","stroke-width":1},g);
+  }
+  function draw(){
+    svg.querySelectorAll(".note").forEach(e=>e.remove());
+    data.notes.forEach((no,idx)=>{
+      const x=t2x(no.t),y=p2y(no.p);
+      const c=el("ellipse",{cx:x,cy:y,rx:6,ry:4,class:"note",stroke:"#06a","stroke-width":1},g);
+      if(no.play)el("ellipse",{cx:x,cy:y,rx:5,ry:3,fill:"#0c0"},c);
+      c.onclick=ev=>{
+        ev.stopPropagation();
+        if(ev.shiftKey){
+          data.notes.splice(idx,1);
+          draw();
+          updateJSON();
+          return;
+        }
+        const np=prompt("音高 0-6",no.p);
+        if(np!==null&&np!==""){no.p=+np;draw();updateJSON();}
+      };
+    });
+  }
+  draw();
+  svg.onclick=ev=>{
+    if(ev.target.classList.contains("note"))return;
+    let rect=svg.getBoundingClientRect();
+    let x=ev.clientX-rect.left,y=ev.clientY-rect.top;
+    if(x<40)return;
+    let t=snap(Math.round((x-40)/1.5)),p=Math.max(0,Math.min(6,y2p(y)));
+    data.notes.push({t:t,p:p});
+    data.notes.sort((a,b)=>a.t-b.t);
+    draw();
+    updateJSON();
+  };
+  window.staffDraw=draw;
+}
+
+function updateJSON(){
+  $("#json").textContent=JSON.stringify(data);
+}
+
+function play(){
+  if(playing){clearInterval(playTimer);playing=false;$("button").textContent="播放";window.staffDraw();return;}
+  playing=true;
+  $("button").textContent="停止";
+  const audioCtx=new(window.AudioContext||window.webkitAudioContext)();
+  playStart=audioCtx.currentTime;
+  let idx=0;
+  playTimer=setInterval(()=>{
+    let now=(audioCtx.currentTime-playStart)*1000;
+    data.notes.forEach(n=>n.play=false);
+    while(idx<data.notes.length&&t2x(data.notes[idx].t)<=t2x(now/2)){
+      const n=data.notes[idx];
+      n.play=true;
+      const vol=interpolate(data.vol,n.t*2)/100;
+      const speed=interpolate(data.speed,n.t*2);
+      const freq=440*Math.pow(2,(n.p-3)/12);
+      const osc=audioCtx.createOscillator();
+      const gain=audioCtx.createGain();
+      osc.type="sine";
+      osc.frequency.value=freq;
+      gain.gain.value=vol*0.3;
+      osc.connect(gain);gain.connect(audioCtx.destination);
+      osc.start();osc.stop(audioCtx.currentTime+0.2);
+      idx++;
+    }
+    window.staffDraw();
+    if(idx>=data.notes.length){clearInterval(playTimer);playing=false;$("button").textContent="播放";}
+  },50);
+}
+
+function interpolate(arr,t){
+  if(t<=arr[0].t)return arr[0].v;
+  if(t>=arr[arr.length-1].t)return arr[arr.length-1].v;
+  for(let i=0;i<arr.length-1;i++){
+    if(t>=arr[i].t&&t<=arr[i+1].t){
+      let d=arr[i+1].t-arr[i].t;
+      if(d===0)return arr[i].v;
+      return arr[i].v+(arr[i+1].v-arr[i].v)*(t-arr[i].t)/d;
+    }
+  }
+}
+
+function init(){
+  $("#app").innerHTML="";
+  buildLine("vol",H2,data.vol,"#f60");
+  buildLine("speed",H2,data.speed,"#08c");
+  buildStaff();
+  const bar=el("div",{},$("#app"));
+  const btn=el("button",{},bar);btn.textContent="播放";btn.onclick=play;
+  const pre=el("pre",{id:"json"},bar);
+  updateJSON();
+}
+init();
+</script>
+</body>
+</html>

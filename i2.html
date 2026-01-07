@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>七线谱编辑器</title>
+    <style>
+        body { margin: 20px; font-family: sans-serif; background: #f5f5f5; }
+        .container { display: flex; flex-direction: column; gap: 30px; }
+        .section { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        .section-title { font-size: 18px; font-weight: bold; margin-bottom: 15px; color: #333; }
+        .controls { display: flex; gap: 15px; margin-top: 20px; }
+        button { padding: 8px 16px; background: #4a6fa5; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:hover { background: #3a5a8a; }
+        .key-point { fill: #ff6b6b; cursor: pointer; }
+        .key-point:hover { fill: #ff3333; }
+        .note { fill: #4a6fa5; cursor: move; }
+        .note:hover { fill: #3a5a8a; }
+        .selected { fill: #ff6b6b; }
+        .timeline { stroke: #999; stroke-width: 1; stroke-dasharray: 4; }
+        .time-marker { stroke: #4a6fa5; stroke-width: 1; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="section">
+        <svg id="staff" width="100%" height="280" style="border: 1px solid #dddddd;"></svg>
+        <svg id="volumeGraph" width="100%" height="120" style="border: 1px solid #76eb99;"></svg>
+        <svg id="tempoGraph" width="100%" height="120" style="border: 1px solid #be5353;"></svg>
+    </div>
+    
+    <div class="section">
+        <div class="section-title">控制面板</div>
+        <div class="controls">
+            <button id="playBtn">播放</button>
+            <button id="pauseBtn">暂停</button>
+            <button id="stopBtn">停止</button>
+            <button id="exportBtn">导出数据</button>
+            <button id="importBtn">导入数据</button>
+            <input type="file" id="importFile" accept=".json" style="display:none;">
+        </div>
+    </div>
+    
+    <div class="section">
+        <div class="section-title">当前数据 (JSON格式)</div>
+        <textarea id="jsonData" style="width:100%; height:200px; font-family:monospace;"></textarea>
+    </div>
+</div>
+
+<script>
+// 应用状态和数据
+const state = {
+    volumePoints: [{time:0, value:0.7}, {time:4, value:0.7}, {time:8, value:0.3}, {time:12, value:0.8}],
+    tempoPoints: [{time:0, value:1}, {time:4, value:1}, {time:8, value:1}, {time:12, value:1}],
+    notes: [
+        {id:1, time:1, pitch:2, duration:1},
+        {id:2, time:2, pitch:4, duration:2},
+        {id:3, time:4.5, pitch:6, duration:1},
+        {id:4, time:6, pitch:1, duration:2},
+        {id:5, time:8, pitch:3, duration:1.5},
+        {id:6, time:10, pitch:5, duration:1}
+    ],
+    selectedNote: null,
+    dragging: null,
+    isPlaying: false,
+    audioContext: null,
+    currentNoteIndex: 0,
+    startTime: 0,
+    lastUpdate: 0,
+    currentBeat: 0,          // 新增
+    beatsPerMinute: 120      // 默认，会被 tempoPoints 覆盖
+};
+
+// 常量配置
+const CONFIG = {
+    staffLines: 7,
+    minPitch: 0,
+    maxPitch: 6,
+    minTime: 0,
+    maxTime: 16,
+    noteColors: ['#4a6fa5', '#6b8cbc', '#8aa9d3', '#a9c6ea', '#c8e3ff'],
+    timeDivision: 0.5
+};
+var noteFrequency = new Array(128);
+(function calcSoundFrequencies() {
+    // 标准音高 A4 的频率
+    const standardFrequency = 440.0;
+
+    // 用于存放 0 ~ 127 音高 对应的 音符频率
+    for (let i = 0; i <= 127; i++) {
+        noteFrequency[i] = (standardFrequency / 32.0) * Math.pow(2, (i - 9.0) / 12.0);
+        //console.log("音高 " + i + " 对应的频率为 " + noteFrequency[i] + " Hz");
+    }
+})();
+
+/* 2. 把“秒”转成“拍”的工具 */
+function secondsToBeats(sec, bpm) {
+    return sec * (bpm / 60);
+}
+
+/* 3. 把“拍”转成“秒”的工具 */
+function beatsToSeconds(beats, bpm) {
+    return beats * (60 / bpm);
+}
+
+// 初始化SVG元素
+const volumeSvg = document.getElementById('volumeGraph');
+const tempoSvg = document.getElementById('tempoGraph');
+const staffSvg = document.getElementById('staff');
+
+// 记录“已经出过声”的音符 id
+const playedIds = new Set();
+
+// 绘制七线谱
+function drawStaff() {
+    staffSvg.innerHTML = '';
+    const width = staffSvg.clientWidth;
+    const height = staffSvg.clientHeight;
+    const lineSpacing = height / (CONFIG.staffLines + 2);
+    
+    // 绘制七条线
+    for (let i = 0; i < CONFIG.staffLines; i++) {
+        const y = lineSpacing * (i + 1);
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('x1', '0');
+        line.setAttribute('y1', y);
+        line.setAttribute('x2', width);
+        line.setAttribute('y2', y);
+        line.setAttribute('stroke', '#000');
+        line.setAttribute('stroke-width', '1');
+        staffSvg.appendChild(line);
+    }
+    
+    // 绘制时间线
+    for (let t = 0; t <= CONFIG.maxTime; t += CONFIG.timeDivision) {
+        const x = (t / CONFIG.maxTime) * width;
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('x1', x);
+        line.setAttribute('y1', 0);
+        line.setAttribute('x2', x);
+        line.setAttribute('y2', height);
+        line.setAttribute('class', t % 1 === 0 ? 'time-marker' : 'timeline');
+        staffSvg.appendChild(line);
+        
+        // 添加时间标签
+        if (t % 1 === 0) {
+            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            text.setAttribute('x', x + 2);
+            text.setAttribute('y', 15);
+            text.setAttribute('fill', '#666');
+            text.setAttribute('font-size', '12');
+            text.textContent = t;
+            staffSvg.appendChild(text);
+        }
+    }
+    
+    // 绘制音符
+    state.notes.forEach(note => {
+        const x = (note.time / CONFIG.maxTime) * width;
+        const y = lineSpacing * (CONFIG.staffLines - note.pitch);
+        const noteWidth = (note.duration / CONFIG.maxTime) * width;
+        
+        // 绘制音符主体
+        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        rect.setAttribute('x', x);
+        rect.setAttribute('y', y - lineSpacing/2);
+        rect.setAttribute('width', Math.max(10, noteWidth));
+        rect.setAttribute('height', lineSpacing);
+        rect.setAttribute('class', 'note');
+        rect.setAttribute('data-id', note.id);
+        if (state.selectedNote === note.id) rect.classList.add('selected');
+        rect.addEventListener('mousedown', startNoteDrag);
+        rect.addEventListener('contextmenu', deleteNote);
+        staffSvg.appendChild(rect);
+        
+        // 绘制音符时长控制柄
+        const handle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        handle.setAttribute('cx', x + noteWidth);
+        handle.setAttribute('cy', y);
+        handle.setAttribute('r', 5);
+        handle.setAttribute('fill', '#333');
+        handle.setAttribute('data-id', note.id);
+        handle.addEventListener('mousedown', startDurationDrag);
+        staffSvg.appendChild(handle);
+    });
+    
+    // 添加点击添加音符事件
+    staffSvg.addEventListener('mousedown', addNoteOnClick);
+}
+
+// 绘制线性图
+function drawLinearGraph(svg, points, type) {
+    svg.innerHTML = '';
+    const width = svg.clientWidth;
+    const height = svg.clientHeight;
+    const margin = 25;
+    
+    // 绘制坐标轴
+    const axis = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    axis.setAttribute('x1', 0);
+    axis.setAttribute('y1', height - margin);
+    axis.setAttribute('x2', width);
+    axis.setAttribute('y2', height - margin);
+    axis.setAttribute('stroke', '#999');
+    axis.setAttribute('stroke-width', '2');
+    svg.appendChild(axis);
+    
+    // 绘制时间线
+    for (let t = 0; t <= CONFIG.maxTime; t += CONFIG.timeDivision) {
+        const x = (t / CONFIG.maxTime) * (width);
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('x1', x);
+        line.setAttribute('y1', 0);
+        line.setAttribute('x2', x);
+        line.setAttribute('y2', height);
+        line.setAttribute('class', t % 1 === 0 ? 'time-marker' : 'timeline');
+        svg.appendChild(line);
+    }
+    
+    // 绘制连线
+    if (points.length > 0) {
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        let d = `M ${(points[0].time/CONFIG.maxTime)*(width)} ${height - margin - points[0].value*(height-2*margin)}`;
+        for (let i = 1; i < points.length; i++) {
+            d += ` L ${(points[i].time/CONFIG.maxTime)*(width)} ${height - margin - points[i].value*(height-2*margin)}`;
+        }
+        path.setAttribute('d', d);
+        path.setAttribute('stroke', type === 'volume' ? '#4a6fa5' : '#6b8cbc');
+        path.setAttribute('stroke-width', '2');
+        path.setAttribute('fill', 'none');
+        svg.appendChild(path);
+    }
+    
+    // 绘制关键点
+    points.forEach((point, index) => {
+        const cx = (point.time/CONFIG.maxTime)*(width);
+        const cy = height - margin - point.value*(height-2*margin);
+        
+        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        circle.setAttribute('cx', cx);
+        circle.setAttribute('cy', cy);
+        circle.setAttribute('r', 10);
+        circle.setAttribute('class', 'key-point');
+        circle.setAttribute('data-index', index);
+        circle.setAttribute('data-type', type);
+        circle.addEventListener('mousedown', startPointDrag);
+        svg.appendChild(circle);
+        
+        // 显示数值
+        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        text.setAttribute('x', cx + 8);
+        text.setAttribute('y', cy - 8);
+        text.setAttribute('font-size', '12');
+        text.setAttribute('fill', '#666');
+        text.textContent = type === 'volume' ? Math.round(point.value*100) + '%' : point.value.toFixed(2);
+        svg.appendChild(text);
+    });
+    
+    // 添加点击添加关键点事件
+    svg.addEventListener('mousedown', (e) => addKeyPoint(e, type));
+}
+
+// 添加关键点
+function addKeyPoint(e, type) {
+    if (e.target.classList.contains('key-point')) return;
+    
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const width = e.currentTarget.clientWidth;
+    const margin = 20;
+    
+    // 计算时间和值
+    const time = Math.max(0, Math.min(CONFIG.maxTime, 
+        ((x - margin) / (width - 2*margin)) * CONFIG.maxTime));
+    const snappedTime = Math.round(time / CONFIG.timeDivision) * CONFIG.timeDivision;
+    
+    const points = type === 'volume' ? state.volumePoints : state.tempoPoints;
+
+    // 检查是否已有该时间点
+    const existingPoint = points.find(p => p.time === snappedTime);
+    if (existingPoint) {
+        return;
+    }
+
+    // 检查附近是否已有关键点（允许的时间误差）
+    const timeThreshold = CONFIG.timeDivision/4; // 使用时间分段作为阈值
+    const nearbyPoint = points.find(p => Math.abs(p.time - snappedTime) <= timeThreshold);
+    
+    // 如果附近已有关键点，则不添加
+    if (nearbyPoint) {
+        return;
+    }
+
+    // 查找插入位置
+    let insertIndex = points.findIndex(p => p.time > snappedTime);
+    if (insertIndex === -1) insertIndex = points.length;
+
+    
+    
+    // 计算插入点的值（线性插值）
+    let value;
+    if (insertIndex === 0) {
+        value = points[0] ? points[0].value : 0.5;
+    } else if (insertIndex === points.length) {
+        value = points[points.length-1] ? points[points.length-1].value : 0.5;
+    } else {
+        const prev = points[insertIndex-1];
+        const next = points[insertIndex];
+        const ratio = (snappedTime - prev.time) / (next.time - prev.time);
+        value = prev.value + ratio * (next.value - prev.value);
+    }
+    
+    // 添加新点
+    points.splice(insertIndex, 0, {time: snappedTime, value});
+    
+    // 重新绘制
+    updateUI();
+    updateJSON();
+}
+
+// 添加音符
+function addNoteOnClick(e) {
+    if (e.target.classList.contains('note') || e.target.classList.contains('selected')) return;
+    
+    const rect = staffSvg.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    
+    const width = staffSvg.clientWidth;
+    const height = staffSvg.clientHeight;
+    const lineSpacing = height / (CONFIG.staffLines + 2);
+    
+    // 计算时间和音高
+    const time = Math.max(0, Math.min(CONFIG.maxTime, 
+        (x / width) * CONFIG.maxTime));
+    const snappedTime = Math.round(time / CONFIG.timeDivision) * CONFIG.timeDivision;
+    
+    const pitch = Math.max(CONFIG.minPitch, Math.min(CONFIG.maxPitch, 
+        CONFIG.staffLines - Math.round(y / lineSpacing)));
+    
+    // 创建新音符
+    const newNote = {
+        id: Date.now(),
+        time: snappedTime,
+        pitch,
+        duration: CONFIG.timeDivision
+    };
+    
+    state.notes.push(newNote);
+    updateUI();
+    updateJSON();
+}
+
+function playLoop() {
+    if (!state.isPlaying) return;
+
+    const now   = performance.now();
+    const dtSec = (now - state.startTime) / 1000;   // 本帧多少秒
+    state.startTime = now;
+
+    // 当前 BPM（40-200）
+    const bpm = 40 + 160 * getValueAtTime(state.tempoPoints, state.currentBeat);
+    // 本帧走了多少拍
+    const dtBeat = secondsToBeats(dtSec, bpm);
+    state.currentBeat += dtBeat;
+
+    // 触发音符
+    const tolerance = 0.02; // 拍为单位
+    state.notes.forEach(n => {
+        if (!playedIds.has(n.id) &&
+            n.time - tolerance <= state.currentBeat &&
+            state.currentBeat <= n.time + tolerance) {
+            const vol = getValueAtTime(state.volumePoints, n.time);
+            playNote(n.pitch, vol, 0.5);   // 0.5 s 时长
+            playedIds.add(n.id);
+        }
+    });
+
+    // 画播放头（传“拍”）
+    drawPlayhead(state.currentBeat);
+
+    requestAnimationFrame(playLoop);
+}
+
+// 开始拖拽关键点
+function startPointDrag(e) {
+    e.preventDefault();
+    const index = parseInt(e.target.getAttribute('data-index'));
+    const type = e.target.getAttribute('data-type');
+    const points = type === 'volume' ? state.volumePoints : state.tempoPoints;
+    
+    state.dragging = {type, index, startX: e.clientX, startY: e.clientY, 
+        startTime: points[index].time, startValue: points[index].value};
+    
+    document.addEventListener('mousemove', dragPoint);
+    document.addEventListener('mouseup', stopDragPoint);
+}
+
+// 拖拽关键点
+function dragPoint(e) {
+    if (!state.dragging) return;
+    
+    const rect = state.dragging.type === 'volume' ? 
+        volumeSvg.getBoundingClientRect() : tempoSvg.getBoundingClientRect();
+    const width = rect.width;
+    const margin = 20;
+    
+    const dx = e.clientX - state.dragging.startX;
+    const dy = e.clientY - state.dragging.startY;
+    
+    const points = state.dragging.type === 'volume' ? 
+        state.volumePoints : state.tempoPoints;
+    
+    // 计算新的时间和值
+    const timeDelta = (dx / (width - 2*margin)) * CONFIG.maxTime;
+    const newTime = Math.max(0, Math.min(CONFIG.maxTime, 
+        state.dragging.startTime + timeDelta));
+    const snappedTime = Math.round(newTime / CONFIG.timeDivision) * CONFIG.timeDivision;
+    
+    const height = rect.height;
+    const valueDelta = dy / (height - 2*margin);
+    let newValue = Math.max(0, Math.min(1, state.dragging.startValue - valueDelta));
+    
+    points[state.dragging.index].value = newValue;
+    
+    points[state.dragging.index].time = snappedTime;
+    
+    // 重新绘制
+    updateUI();
+    updateJSON();
+}
+
+// 停止拖拽关键点
+function stopDragPoint() {
+    state.dragging = null;
+    document.removeEventListener('mousemove', dragPoint);
+    document.removeEventListener('mouseup', stopDragPoint);
+}
+
+// 开始拖拽音符
+function startNoteDrag(e) {
+    e.preventDefault();
+    const id = parseInt(e.target.getAttribute('data-id'));
+    const note = state.notes.find(n => n.id === id);
+    if (!note) return;
+    
+    state.selectedNote = id;
+    state.dragging = {type: 'note', id, startX: e.clientX, startY: e.clientY, 
+        startTime: note.time, startPitch: note.pitch};
+    
+    document.addEventListener('mousemove', dragNote);
+    document.addEventListener('mouseup', stopDragNote);
+    
+    updateUI();
+}
+
+// 拖拽音符
+function dragNote(e) {
+    if (!state.dragging || state.dragging.type !== 'note') return;
+    
+    const rect = staffSvg.getBoundingClientRect();
+    const width = staffSvg.clientWidth;
+    const height = staffSvg.clientHeight;
+    const lineSpacing = height / (CONFIG.staffLines + 2);
+    
+    const dx = e.clientX - state.dragging.startX;
+    const dy = e.clientY - state.dragging.startY;
+    
+    const note = state.notes.find(n => n.id === state.dragging.id);
+    if (!note) return;
+    
+    // 计算新的时间和音高
+    const timeDelta = (dx / width) * CONFIG.maxTime;
+    let newTime = Math.max(0, Math.min(CONFIG.maxTime - note.duration, 
+        state.dragging.startTime + timeDelta));
+    newTime = Math.round(newTime / CONFIG.timeDivision) * CONFIG.timeDivision;
+    
+    const pitchDelta = -dy / lineSpacing;
+    let newPitch = Math.max(CONFIG.minPitch, Math.min(CONFIG.maxPitch, 
+        Math.round(state.dragging.startPitch + pitchDelta)));
+    
+    note.time = newTime;
+    note.pitch = newPitch;
+    
+    // 重新绘制
+    updateUI();
+    updateJSON();
+}
+
+// 调整音符时长
+function startDurationDrag(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    const id = parseInt(e.target.getAttribute('data-id'));
+    const note = state.notes.find(n => n.id === id);
+    if (!note) return;
+    
+    state.selectedNote = id;
+    state.dragging = {type: 'duration', id, startX: e.clientX, startTime: note.time, 
+        startDuration: note.duration};
+    
+    document.addEventListener('mousemove', dragDuration);
+    document.addEventListener('mouseup', stopDragDuration);
+    
+    updateUI();
+}
+
+// 拖拽调整时长
+function dragDuration(e) {
+    if (!state.dragging || state.dragging.type !== 'duration') return;
+    
+    const rect = staffSvg.getBoundingClientRect();
+    const width = staffSvg.clientWidth;
+    
+    const dx = e.clientX - state.dragging.startX;
+    
+    const note = state.notes.find(n => n.id === state.dragging.id);
+    if (!note) return;
+    
+    // 计算新的时长
+    const durationDelta = (dx / width) * CONFIG.maxTime;
+    let newDuration = Math.max(CONFIG.timeDivision, 
+        Math.min(CONFIG.maxTime - note.time, 
+            state.dragging.startDuration + durationDelta));
+    newDuration = Math.round(newDuration / CONFIG.timeDivision) * CONFIG.timeDivision;
+    
+    note.duration = newDuration;
+    
+    // 重新绘制
+    updateUI();
+    updateJSON();
+}
+
+// 停止拖拽音符
+function stopDragNote() {
+    state.dragging = null;
+    document.removeEventListener('mousemove', dragNote);
+    document.removeEventListener('mouseup', stopDragNote);
+}
+
+// 停止拖拽时长
+function stopDragDuration() {
+    state.dragging = null;
+    document.removeEventListener('mousemove', dragDuration);
+    document.removeEventListener('mouseup', stopDragDuration);
+}
+
+// 删除音符
+function deleteNote(e) {
+    e.preventDefault();
+    const id = parseInt(e.target.getAttribute('data-id'));
+    state.notes = state.notes.filter(n => n.id !== id);
+    state.selectedNote = null;
+    
+    updateUI();
+    updateJSON();
+    return false;
+}
+
+function playNextNote() {
+    if (!state.isPlaying) return;
+
+    const currentTime = performance.now();
+    const elapsed = (currentTime - state.startTime) / 1000;   // 秒
+
+    // 1. 找出“本次刚刚到达起点”的音符
+    state.notes.forEach(note => {
+        // 精度放宽到 20 ms，防止帧间隔漏掉
+        if (!playedIds.has(note.id) && note.time - elapsed <= 0.02 && elapsed <= note.time + 0.02) {
+            const volume = getValueAtTime(state.volumePoints, note.time);
+            const tempo  = getValueAtTime(state.tempoPoints,  note.time);
+            playNote(note.pitch, volume, tempo);
+            playedIds.add(note.id);          // 标记为已播放
+        }
+    });
+
+    // 2. 画播放头
+    drawPlayhead(state.currentBeat);
+
+    // 3. 继续循环
+    requestAnimationFrame(playNextNote);
+}
+
+// 获取指定时间的值（线性插值）
+function getValueAtTime(points, time) {
+    if (points.length === 0) return 0.5;
+    if (points.length === 1) return points[0].value;
+    
+    // 查找当前时间点所在区间
+    let prevPoint = points[0];
+    for (let i = 1; i < points.length; i++) {
+        if (points[i].time >= time) {
+            const nextPoint = points[i];
+            const ratio = (time - prevPoint.time) / (nextPoint.time - prevPoint.time);
+            
+            if (points === state.tempoPoints) {
+                // 速度：40-200 BPM
+                return prevPoint.value + ratio * (nextPoint.value - prevPoint.value);
+            } else {
+                // 音量：0-1
+                return prevPoint.value + ratio * (nextPoint.value - prevPoint.value);
+            }
+        }
+        prevPoint = points[i];
+    }
+    
+    return prevPoint.value;
+}
+
+// 播放单个音符
+function playNote(pitch, volume, tempo) {
+    if (!state.audioContext) return;
+    
+    const oscillator = state.audioContext.createOscillator();
+    const gainNode = state.audioContext.createGain();  
+    const frequency = noteFrequency[60 + pitch]; // 60 是 MIDI 音高 C4
+    oscillator.frequency.value = frequency;
+    oscillator.type = 'sine';
+ 
+    gainNode.gain.value = volume;
+
+    oscillator.connect(gainNode);
+    oscillator.connect(state.audioContext.destination);
+    oscillator.start();
+    oscillator.stop(state.audioContext.currentTime + 0.2);
+    console.log("播放音符 音高: " + pitch + " 频率: " + frequency + "Hz 音量: " + volume.toFixed(2) + " 持续时间: " + (0.5).toFixed(2) + "秒");
+}
+
+// 绘制播放头
+function drawPlayhead(beat) {
+    // 移除旧线
+    document.querySelectorAll('#playhead,.time-indicator').forEach(el => el.remove());
+
+    const width = staffSvg.clientWidth;
+    const x = (beat / CONFIG.maxTime) * width;   // 拍 -> 像素
+
+    // 七线谱
+    const ph = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    ph.id = 'playhead';
+    ph.setAttribute('x1', x);
+    ph.setAttribute('y1', 0);
+    ph.setAttribute('x2', x);
+    ph.setAttribute('y2', staffSvg.clientHeight);
+    ph.setAttribute('stroke', '#ff6b6b');
+    ph.setAttribute('stroke-width', 2);
+    ph.setAttribute('stroke-dasharray', '5,5');
+    staffSvg.appendChild(ph);
+
+    // 音量/速度图
+    [volumeSvg, tempoSvg].forEach(svg => {
+        const ind = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        ind.setAttribute('class', 'time-indicator');
+        ind.setAttribute('x1', x);
+        ind.setAttribute('y1', 0);
+        ind.setAttribute('x2', x);
+        ind.setAttribute('y2', svg.clientHeight);
+        ind.setAttribute('stroke', '#ff6b6b');
+        ind.setAttribute('stroke-width', 2);
+        ind.setAttribute('stroke-dasharray', '5,5');
+        svg.appendChild(ind);
+    });
+}
+
+function playMusic() {
+    if (state.isPlaying) return;
+    state.isPlaying = true;
+    playedIds.clear();
+    state.currentBeat = 0;
+    state.startTime = performance.now();
+
+    if (!state.audioContext) {
+        state.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    playLoop();          // 启动循环
+}
+
+function pauseMusic() {
+    state.isPlaying = false;
+    playedIds.clear();
+    document.querySelectorAll('#playhead,.time-indicator').forEach(el => el.remove());
+}
+
+function stopMusic() {
+    state.isPlaying = false;
+    state.currentBeat = 0;
+    playedIds.clear();
+    document.querySelectorAll('#playhead,.time-indicator').forEach(el => el.remove());
+}
+
+// 导出数据
+function exportData() {
+    const data = {
+        volumePoints: state.volumePoints,
+        tempoPoints: state.tempoPoints,
+        notes: state.notes,
+        config: CONFIG
+    };
+    
+    const dataStr = JSON.stringify(data, null, 2);
+    const dataBlob = new Blob([dataStr], {type: 'application/json'});
+    
+    const downloadLink = document.createElement('a');
+    downloadLink.href = URL.createObjectURL(dataBlob);
+    downloadLink.download = 'staff-editor-data.json';
+    downloadLink.click();
+}
+
+// 导入数据
+function importData() {
+    document.getElementById('importFile').click();
+}
+
+// 处理导入文件
+function handleImport(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    
+    const reader = new FileReader();
+    reader.onload = function(event) {
+        try {
+            const data = JSON.parse(event.target.result);
+            
+            if (data.volumePoints) state.volumePoints = data.volumePoints;
+            if (data.tempoPoints) state.tempoPoints = data.tempoPoints;
+            if (data.notes) state.notes = data.notes;
+            
+            updateUI();
+            updateJSON();
+        } catch (error) {
+            alert('导入失败：文件格式不正确');
+        }
+    };
+    reader.readAsText(file);
+    
+    // 清空文件输入，以便可以再次选择同一文件
+    e.target.value = '';
+}
+
+// 更新UI
+function updateUI() {
+    drawLinearGraph(volumeSvg, state.volumePoints, 'volume');
+    drawLinearGraph(tempoSvg, state.tempoPoints, 'tempo');
+    drawStaff();
+}
+
+// 更新JSON显示
+function updateJSON() {
+    const data = {
+        volumePoints: state.volumePoints,
+        tempoPoints: state.tempoPoints,
+        notes: state.notes
+    };
+    document.getElementById('jsonData').value = JSON.stringify(data, null, 2);
+}
+
+// 初始化事件监听器
+function initEventListeners() {
+    document.getElementById('playBtn').addEventListener('click', playMusic);
+    document.getElementById('pauseBtn').addEventListener('click', pauseMusic);
+    document.getElementById('stopBtn').addEventListener('click', stopMusic);
+    document.getElementById('exportBtn').addEventListener('click', exportData);
+    document.getElementById('importBtn').addEventListener('click', importData);
+    document.getElementById('importFile').addEventListener('change', handleImport);
+    
+    // 窗口大小变化时重新绘制
+    window.addEventListener('resize', updateUI);
+}
+
+// 初始化应用
+function init() {
+    initEventListeners();
+    updateUI();
+    updateJSON();
+}
+
+// 启动应用
+document.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>
